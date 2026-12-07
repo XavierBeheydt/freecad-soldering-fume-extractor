@@ -1,0 +1,332 @@
+# -*- coding: utf-8 -*-
+"""TwoWayThread: native, parametric two-way (RH + LH crossed) screw and knurled nuts.
+
+Creates PartDesign Bodies driven by a Spreadsheet, using only native features:
+
+  TwoWayScrew (Body)
+    Core            AdditiveCylinder      Diameter x Length
+    RightGrooves    SubtractiveHelix      V groove, lead = Pitch * Starts, right-handed
+    RightPattern    PolarPattern          x Starts
+    LeftGrooves     SubtractiveHelix      same groove, left-handed
+    LeftPattern     PolarPattern          x Starts
+    TipChamfer      Groove (revolve)      lead-in cone at the free end
+
+  TwoWayNutRight / TwoWayNutLeft (Body)
+    NutBlank        AdditiveCylinder      NutDiameter x NutHeight
+    Knurl / HexFlat / Lobe  + PolarPattern  grip chosen by GripType (others parked outside)
+    Bore            SubtractiveCylinder   minor diameter + clearance (blind if NutClosed)
+    ThreadGrooves   SubtractiveHelix      tooth + clearance, one hand
+    ThreadPattern   PolarPattern          x Starts
+    Countersinks    Groove (revolve)      45 deg entry chamfer, both faces
+    EdgeChamfers    Groove (revolve)      outer edge chamfer, both faces
+
+Edit any value in the TwoWayParams spreadsheet and recompute: everything follows.
+
+Why it works: the classic printable two-way screw is the INTERSECTION of a
+right-hand and a left-hand multi-start V thread of the same pitch, i.e. a
+cylinder with both sets of helical grooves cut away. A nut of either hand runs
+on it. Reverse-engineered proportions (D 30 reference): pitch = 0.139 D,
+6 starts, depth = 0.117 D, 60 deg V. Defaults below are the M12 version.
+
+Usage: Macro > Macros... > Execute (or open this file and press Run). It
+creates a new document. Body placements: screw at the origin, thread axis +Z.
+"""
+import math
+
+import FreeCAD as App
+import Sketcher
+
+DEFAULTS = [
+    # alias, value, comment
+    ("Diameter", "12 mm", "major diameter"),
+    ("Pitch", "=10 mm / 6", "axial crest spacing of one hand (lead = Pitch * Starts)"),
+    ("Starts", "6", "starts per hand"),
+    ("Depth", "1.4 mm", "radial thread depth"),
+    ("FlankAngle", "30 deg", "flank half-angle (30 = 60 deg V)"),
+    ("Length", "6 mm", "threaded length (closed nut: keep <= NutHeight - NutCap)"),
+    ("TipChamfer", "1.2 mm", "lead-in cone length at the free end"),
+    ("Clearance", "0.3 mm", "radial print clearance of the nuts"),
+    ("NutHeight", "8 mm", ""),
+    ("NutClosed", "1", "0 = through nut, 1 = closed (cap) nut"),
+    ("NutCap", "1.6 mm", "closed face thickness (NutClosed = 1)"),
+    ("NutDiameter", "22 mm", "knurl outer diameter"),
+    ("GripType", "1", "nut grip: 0 smooth, 1 knurl, 2 hex, 3 lobes"),
+    ("KnurlCount", "24", ""),
+    ("KnurlRadius", "1 mm", "radius of each knurl flute"),
+    ("KnurlDepth", "0.8 mm", ""),
+    ("HexAF", "19 mm", "hex across flats (GripType 2), keep < NutDiameter"),
+    ("LobeCount", "6", "lobes (GripType 3)"),
+    ("LobeRadius", "3 mm", ""),
+    ("LobeDepth", "2 mm", ""),
+    ("NutChamfer", "0.6 mm", "outer edge chamfer"),
+    ("Countersink", "0.6 mm", "thread entry chamfer"),
+    ("Ext", "0.4 mm", "tool overshoot (keep > 0)"),
+    ("Margin", "2.5 mm", "helix overrun past each end (keep > Pitch)"),
+]
+
+
+# ------------------------------------------------------------------ helpers
+def make_sheet(doc, name="TwoWayParams"):
+    ss = doc.addObject("Spreadsheet::Sheet", name)
+    ss.set("A1", "Parameter")
+    ss.set("B1", "Value")
+    ss.set("C1", "Note")
+    for i, (alias, value, note) in enumerate(DEFAULTS, start=2):
+        ss.set(f"A{i}", alias)
+        ss.set(f"B{i}", value)
+        ss.setAlias(f"B{i}", alias)
+        if note:
+            ss.set(f"C{i}", note)
+    doc.recompute()
+    return ss
+
+
+def add(body, cls, name):
+    """Create a feature in the body and force the Tip onto it.
+
+    PolarPattern objects created from Python do not take the Tip, so the next
+    feature would silently branch off an older one.
+    """
+    obj = body.newObject(cls, name)
+    if obj.isDerivedFrom("PartDesign::Feature"):
+        body.Tip = obj
+    return obj
+
+
+def origin_feature(body, role):
+    for f in body.Origin.OriginFeatures:
+        if f.Role == role:
+            return f
+    raise RuntimeError(role)
+
+
+def polygon_sketch(body, name, pts):
+    """Closed polygon on the body XZ plane (sketch x = radius, sketch y = axial z).
+
+    pts: list of (x_expr, y_expr); every vertex is pinned to the origin with
+    DistanceX / DistanceY constraints bound to the expressions, so the sketch
+    is fully constrained and follows the spreadsheet.
+    """
+    sk = add(body, "Sketcher::SketchObject", name)
+    sk.AttachmentSupport = (origin_feature(body, "XZ_Plane"), [""])
+    sk.MapMode = "FlatFace"
+    doc = body.Document
+    vals = []
+    for xe, ye in pts:  # evaluate once for a sane starting shape
+        vals.append((evaluate(doc, xe), evaluate(doc, ye)))
+    n = len(vals)
+    for i in range(n):
+        a, b = vals[i], vals[(i + 1) % n]
+        sk.addGeometry(Part_line(a, b), False)
+    for i in range(n):
+        sk.addConstraint(Sketcher.Constraint("Coincident", i, 2, (i + 1) % n, 1))
+    for i, (xe, ye) in enumerate(pts):
+        cx = sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, i, 1, vals[i][0]))
+        sk.renameConstraint(cx, f"P{i}x")
+        sk.setExpression(f"Constraints.P{i}x", xe)
+        cy = sk.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, i, 1, vals[i][1]))
+        sk.renameConstraint(cy, f"P{i}y")
+        sk.setExpression(f"Constraints.P{i}y", ye)
+    sk.Visibility = False
+    return sk
+
+
+def Part_line(a, b):
+    import Part
+    return Part.LineSegment(App.Vector(a[0], a[1], 0), App.Vector(b[0], b[1], 0))
+
+
+def evaluate(doc, expr):
+    """Numeric value (mm or plain number) of an expression string."""
+    sheet = doc.getObjectsByLabel("TwoWayParams")[0] if doc.getObjectsByLabel("TwoWayParams") else None
+    v = (sheet or doc.Objects[0]).evalExpression(expr)
+    return float(getattr(v, "Value", v))
+
+
+def cylinder(body, cls, name, radius, height, x="0 mm", z="0 mm"):
+    c = add(body, cls, name)
+    c.setExpression("Radius", radius)
+    c.setExpression("Height", height)
+    c.setExpression("Placement.Base.x", x)
+    c.setExpression("Placement.Base.z", z)
+    return c
+
+
+def helix(body, name, profile, lead, height, left):
+    h = add(body, "PartDesign::SubtractiveHelix", name)
+    h.Profile = profile
+    h.ReferenceAxis = (profile, ["V_Axis"])
+    h.Mode = "pitch-height-angle"
+    h.setExpression("Pitch", lead)
+    h.setExpression("Height", height)
+    h.Angle = 0
+    h.LeftHanded = left
+    h.Tolerance = 0.005  # default 0.1 mm approximation breaks the booleans
+    h.Refine = False
+    profile.Visibility = False
+    return h
+
+
+def polar(body, name, original, profile, count):
+    p = add(body, "PartDesign::PolarPattern", name)
+    p.Originals = [original]
+    p.Axis = (profile, ["V_Axis"])
+    p.Angle = 360
+    p.Refine = False
+    p.setExpression("Occurrences", count)
+    original.Visibility = False
+    return p
+
+
+def revolve_cut(body, name, profile):
+    g = add(body, "PartDesign::Groove", name)
+    g.Profile = profile
+    g.ReferenceAxis = (profile, ["V_Axis"])
+    g.Angle = 360
+    profile.Visibility = False
+    return g
+
+
+def finish(body, last):
+    body.Tip = last
+    for f in body.Group:
+        f.Visibility = f is last
+    body.Document.recompute()
+
+
+# ------------------------------------------------------------------ parts
+def make_screw(doc, s, name="TwoWayScrew"):
+    p = s.Name + "."
+    body = doc.addObject("PartDesign::Body", name)
+    core = cylinder(body, "PartDesign::AdditiveCylinder", "Core",
+                    f"{p}Diameter / 2", f"{p}Length")
+    rmin = f"({p}Diameter / 2 - {p}Depth)"
+    rout = f"({p}Diameter / 2 + {p}Ext)"
+    w = f"(({p}Depth + {p}Ext) * tan({p}FlankAngle))"
+    z0 = f"(-{p}Margin)"
+    groove = [(rmin, z0), (rout, f"{z0} - {w}"), (rout, f"{z0} + {w}")]
+    lead = f"{p}Pitch * {p}Starts"
+    height = f"{p}Length + 2 * {p}Margin"
+    last = core
+    for side, left in (("Right", False), ("Left", True)):
+        sk = polygon_sketch(body, f"{side}GrooveProfile", groove)
+        h = helix(body, f"{side}Grooves", sk, lead, height, left)
+        last = polar(body, f"{side}Pattern", h, sk, f"{p}Starts")
+    # lead-in cone: from (rmin - 0.2, Length) up/out through (Dmaj/2, Length - Tip)
+    rtip = f"({rmin} - 0.2 mm)"
+    drop = f"{p}TipChamfer * ({p}Depth + 0.2 mm + {p}Ext) / ({p}Depth + 0.2 mm)"
+    tip = polygon_sketch(body, "TipChamferProfile", [
+        (rtip, f"{p}Length"), (rout, f"{p}Length"), (rout, f"{p}Length - {drop}")])
+    last = revolve_cut(body, "TipChamfer", tip)
+    finish(body, last)
+    return body
+
+
+def ring_pattern(body, name, original, count, p):
+    pat = add(body, "PartDesign::PolarPattern", name)
+    pat.Originals = [original]
+    pat.Axis = (origin_feature(body, "Z_Axis"), [""])
+    pat.Angle = 360
+    pat.Refine = False
+    pat.setExpression("Occurrences", count)
+    original.Visibility = False
+    return pat
+
+
+def grips(body, p):
+    """All grip variants are built; GripType parks the unused cutters outside the
+    blank (they then cut nothing). Suppressing them instead breaks the
+    PolarPattern chain (its BaseFeature goes null).
+
+    0 = smooth, 1 = knurl (round flutes), 2 = hex (across flats HexAF),
+    3 = lobes (big scallops, star-knob look).
+    """
+    h = f"{p}NutHeight + 2 mm"
+    R = f"{p}NutDiameter / 2"
+    off = f"{R} + 1 mm"  # parking position, outside the blank
+
+    def when(kind, x):
+        return f"{p}GripType == {kind} ? {x} : {off} + {p}NutDiameter"
+
+    knurl = cylinder(body, "PartDesign::SubtractiveCylinder", "Knurl", f"{p}KnurlRadius", h,
+                     x=when(1, f"{R} + {p}KnurlRadius - {p}KnurlDepth"), z="-1 mm")
+    ring_pattern(body, "KnurlPattern", knurl, f"{p}KnurlCount", p)
+    hexcut = add(body, "PartDesign::SubtractiveBox", "HexFlat")
+    hexcut.setExpression("Length", f"{p}NutDiameter")
+    hexcut.setExpression("Width", f"2 * {p}NutDiameter")
+    hexcut.setExpression("Height", h)
+    hexcut.setExpression("Placement.Base.x", when(2, f"{p}HexAF / 2"))
+    hexcut.setExpression("Placement.Base.y", f"-{p}NutDiameter")
+    hexcut.setExpression("Placement.Base.z", "-1 mm")
+    ring_pattern(body, "HexPattern", hexcut, "6", p)
+    lobe = cylinder(body, "PartDesign::SubtractiveCylinder", "Lobe", f"{p}LobeRadius", h,
+                    x=when(3, f"{R} + {p}LobeRadius - {p}LobeDepth"), z="-1 mm")
+    ring_pattern(body, "LobePattern", lobe, f"{p}LobeCount", p)
+
+
+def make_nut(doc, s, left, name=None):
+    p = s.Name + "."
+    body = doc.addObject("PartDesign::Body", name or ("TwoWayNutLeft" if left else "TwoWayNutRight"))
+    blank = cylinder(body, "PartDesign::AdditiveCylinder", "NutBlank",
+                     f"{p}NutDiameter / 2", f"{p}NutHeight")
+    grips(body, p)
+    rminc = f"({p}Diameter / 2 - {p}Depth + {p}Clearance)"
+    rmajc = f"({p}Diameter / 2 + {p}Clearance)"
+    # NutClosed = 1: blind (cap nut), the outer face stays closed over NutCap
+    closed = f"{p}NutClosed == 1"
+    cylinder(body, "PartDesign::SubtractiveCylinder", "Bore", rminc,
+             f"{closed} ? {p}NutHeight - {p}NutCap + 1 mm : {p}NutHeight + 2 mm", z="-1 mm")
+    rin = f"({rminc} - {p}Ext)"
+    w = f"(({p}Depth + {p}Ext) * tan({p}FlankAngle))"
+    z0 = f"(-{p}Margin)"
+    sk = polygon_sketch(body, "ToothProfile", [(rmajc, z0), (rin, f"{z0} + {w}"), (rin, f"{z0} - {w}")])
+    h = helix(body, "ThreadGrooves", sk, f"{p}Pitch * {p}Starts",
+              f"{closed} ? {p}NutHeight - {p}NutCap + {p}Margin - {w} : {p}NutHeight + 2 * {p}Margin",
+              left)
+    polar(body, "ThreadPattern", h, sk, f"{p}Starts")
+    # 45 deg countersinks on both faces (cone r = rmajc + cs - |z - face|)
+    ra = f"({rminc} - 0.3 mm)"
+    top = f"({rmajc} + {p}Countersink)"
+    reach = f"({top} - {ra})"
+    cs = polygon_sketch(body, "CountersinkProfile", [
+        (ra, f"-1 mm"), (f"{top} + 1 mm", "-1 mm"), (ra, f"{reach}"),
+    ])
+    lift = f"({closed} ? 50 mm : 0 mm)"  # closed nut: park the top countersink above it
+    cs2 = polygon_sketch(body, "CountersinkTopProfile", [
+        (ra, f"{p}NutHeight + 1 mm + {lift}"), (ra, f"{p}NutHeight - {reach} + {lift}"),
+        (f"{top} + 1 mm", f"{p}NutHeight + 1 mm + {lift}"),
+    ])
+    revolve_cut(body, "Countersink", cs)
+    revolve_cut(body, "CountersinkTop", cs2)
+    # outer edge chamfers (cone r = R - ch + |z - face|)
+    R = f"({p}NutDiameter / 2)"
+    e1 = polygon_sketch(body, "EdgeChamferProfile", [
+        (f"{R} - {p}NutChamfer - 1 mm", "-1 mm"), (f"{R} + 1 mm", "-1 mm"),
+        (f"{R} + 1 mm", f"{p}NutChamfer + 1 mm")])
+    e2 = polygon_sketch(body, "EdgeChamferTopProfile", [
+        (f"{R} - {p}NutChamfer - 1 mm", f"{p}NutHeight + 1 mm"),
+        (f"{R} + 1 mm", f"{p}NutHeight - {p}NutChamfer - 1 mm"),
+        (f"{R} + 1 mm", f"{p}NutHeight + 1 mm")])
+    revolve_cut(body, "EdgeChamfer", e1)
+    last = revolve_cut(body, "EdgeChamferTop", e2)
+    finish(body, last)
+    return body
+
+
+def main():
+    doc = App.newDocument("TwoWayThread")
+    s = make_sheet(doc)
+    screw = make_screw(doc, s)
+    nr = make_nut(doc, s, left=False)
+    nl = make_nut(doc, s, left=True)
+    nr.Placement.Base = App.Vector(30, 0, 0)
+    nl.Placement.Base = App.Vector(-30, 0, 0)
+    doc.recompute()
+    for b in (screw, nr, nl):
+        if b.Shape.isNull() or not b.Shape.isValid():
+            App.Console.PrintWarning(f"TwoWayThread: {b.Name} shape is not valid\n")
+    App.Console.PrintMessage("TwoWayThread: done, edit TwoWayParams and recompute\n")
+
+
+if __name__ == "__main__":
+    main()
