@@ -31,7 +31,7 @@ Interactive exchanges with the user use the user's language.
 
 ## Repository Workflow
 
-Commits, directly on `main`: read
+Branches, worktrees and commits: read
 [repo-workflow.md](.agents/instructions/repo-workflow.md) before any git
 operation.
 
@@ -47,6 +47,11 @@ or a directory.
   text diff, so the commit message describes what changed in the model.
 - FreeCAD backups (`.FCBak`, `.FCStd1`, `.FCStd2`) and `backup/` are ignored
   by git: never commit them.
+- Never run a git command that rewrites a `.FCStd` (checkout, restore,
+  reset, merge) while that file is open in FreeCAD: close it first.
+- The same `.FCStd` opened from two worktrees gets a renamed document
+  (numeric suffix): before editing through the MCP, check the document's
+  `FileName`.
 
 ## Remixes and licenses
 

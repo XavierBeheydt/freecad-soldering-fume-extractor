@@ -4,8 +4,24 @@ Read this before any git operation.
 
 ## Branches
 
-Work happens directly on `main`. No pull requests, no branch protections,
-no CI. Never force push `main`.
+Work happens directly on `main` by default. No pull requests, no branch
+protections, no CI. Never force push `main`.
+
+## Worktrees
+
+Only for parallel work (two versions or experiments at the same time):
+create a branch `<type>/<short-description>` from `main` (`<type>` is a
+Conventional Commits type, e.g. `feat/arm-v2`), checked out in a worktree
+under `.worktrees/`, ignored by git, named after its branch. Once the user
+validates it, merge it into `main`; then, with the user's agreement, remove
+the worktree and its branch:
+
+```sh
+git worktree add -b feat/arm-v2 .worktrees/feat/arm-v2 main
+git merge feat/arm-v2            # from the main checkout
+git worktree remove .worktrees/feat/arm-v2
+git branch -d feat/arm-v2
+```
 
 ## Commits
 

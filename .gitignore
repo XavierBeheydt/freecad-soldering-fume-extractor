@@ -12,3 +12,6 @@ Thumbs.db
 
 # Others
 backup/
+
+# Git worktrees (see .agents/instructions/repo-workflow.md)
+.worktrees/
